@@ -1,0 +1,164 @@
+{
+  "name": "Global Error Handler DB",
+  "nodes": [
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "value": "logs_sistema",
+          "mode": "list",
+          "cachedResultName": "logs_sistema"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "nome_servico": "={{ $json.workflow.name }}",
+            "nivel_log": "ERROR",
+            "mensagem": "=Erro crítico no workflow: {{ $json.workflow.name }}.\n Node: {{ $json.lastNodeExecuted || 'N/A' }}.\n Mensagem: {{ $json.error?.message || 'N/A' }}.",
+            "timestamp": "={{ $now }}",
+            "id_trace": "={{ $json.execution.id }}",
+            "id_sessao": "N/A",
+            "id_usuario": "N/A",
+            "id_log_sistema": 0
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "id_log_sistema",
+              "displayName": "id_log_sistema",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "nome_servico",
+              "displayName": "nome_servico",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "nivel_log",
+              "displayName": "nivel_log",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "mensagem",
+              "displayName": "mensagem",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "id_trace",
+              "displayName": "id_trace",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "id_sessao",
+              "displayName": "id_sessao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "id_usuario",
+              "displayName": "id_usuario",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        208,
+        0
+      ],
+      "id": "2b7cd30c-170e-49d8-85d1-a82e527e3756",
+      "name": "Postgres: (Log Erro Global)",
+      "credentials": {
+        "postgres": {
+          "id": "wFsZq2Ji1xC5QiZ4",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        16,
+        0
+      ],
+      "id": "d9deea44-e8bb-49d1-b295-033fef51c130",
+      "name": "Error Trigger"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Postgres: (Log Erro Global)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "1e9d0e3a-b037-4d6c-ab8e-2cd0a6acd81d",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "fad004ea26c7532f6653e10c89a0601b31a5f00daf10fb36711630122d8cdc02"
+  },
+  "id": "UCeLZg2klRFyLnmT",
+  "tags": []
+}

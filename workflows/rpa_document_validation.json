@@ -1,0 +1,704 @@
+{
+  "name": "RPA Validação Documentos Onboarding",
+  "nodes": [
+    {
+      "parameters": {
+        "triggerOn": "folder",
+        "path": "/data/uploads",
+        "events": [
+          "add"
+        ],
+        "options": {
+          "usePolling": true
+        }
+      },
+      "type": "n8n-nodes-base.localFileTrigger",
+      "typeVersion": 1,
+      "position": [
+        -16,
+        0
+      ],
+      "id": "f955345d-b2ac-46d2-9012-2145db1a194d",
+      "name": "Trigger – Arquivo Recebido",
+      "alwaysOutputData": false
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        208,
+        0
+      ],
+      "id": "0da427b3-8f25-4f29-a072-bc6d29f350ab",
+      "name": "Loop – Processar Arquivos"
+    },
+    {
+      "parameters": {
+        "command": "=/venv/bin/python /home/node/ocr_processor.py '{{$json[\"path\"]}}'\n\n\n\n\n"
+      },
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        416,
+        -96
+      ],
+      "id": "6bd55c54-a8ba-4916-8248-ecd0c434c4c4",
+      "name": "OCR – Extrair Texto (Tesseract)",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\n/**\n * ==== HELPERS GENÉRICOS ====\n */\n\n// Tenta extrair CPF mesmo com ruído (Cht 123 .456:789-00 etc.)\nfunction extractCpf(text) {\n  // 1) Tenta \"CPF: 123.456.789-00\"\n  let m = text.match(/CPF\\s*[:\\-]?\\s*([0-9.\\s:\\-]{11,})/i);\n  let candidate = null;\n\n  if (m) {\n    candidate = m[1];\n  } else {\n    // 2) Fallback: qualquer sequência com vários dígitos/separadores\n    m = text.match(/([0-9.\\s:\\-]{14,})/);\n    if (m) {\n      candidate = m[1];\n    }\n  }\n\n  if (!candidate) return null;\n\n  const digits = candidate.replace(/\\D/g, '');\n  if (digits.length !== 11) return null;\n\n  // Formata bonitinho\n  return (\n    digits.slice(0, 3) +\n    \".\" +\n    digits.slice(3, 6) +\n    \".\" +\n    digits.slice(6, 9) +\n    \"-\" +\n    digits.slice(9)\n  );\n}\n\n// Encontra todas as datas com posição no texto\nfunction extractDatesWithContext(text) {\n  const re = /(\\d{2}[\\/.]\\d{2}[\\/.]\\d{4})/g;\n  const matches = [];\n  let m;\n  while ((m = re.exec(text)) !== null) {\n    matches.push({\n      value: m[1],\n      index: m.index,\n    });\n  }\n  return matches;\n}\n\n// Pega a data mais próxima de alguma palavra-chave (NASC, VALIDADE, etc.)\nfunction extractDateNear(text, keywords) {\n  const upper = text.toUpperCase();\n  const dates = extractDatesWithContext(text);\n\n  for (const d of dates) {\n    const start = Math.max(0, d.index - 80);\n    const ctx = upper.slice(start, d.index + d.value.length + 80);\n    if (keywords.some((k) => ctx.includes(k))) {\n      return d.value;\n    }\n  }\n  return null;\n}\n\n// Verifica se uma string é só um rótulo (\"/ NAME\", \"/ NATIONALITY\", etc.)\nfunction isOnlyLabel(str) {\n  if (!str) return true;\n  const upper = str.toUpperCase().replace(/[\\s/:\\-]+/g, ' ').trim();\n\n  const labels = [\n    'NOME',\n    'NAME',\n    'NOME NAME',\n    'NACIONALIDADE',\n    'NATIONALITY',\n    'NACIONALIDADE NATIONALITY',\n    'NATURALIDADE',\n    'PLACE OF BIRTH',\n    'NATURALIDADE PLACE OF BIRTH',\n    'DATA DE VALIDADE',\n    'DATE OF EXPIRY',\n    'DATA DE VALIDADE DATE OF EXPIRY',\n  ];\n\n  return labels.includes(upper);\n}\n\n/**\n * Pega valor na MESMA linha após a palavra-chave\n * ou, se não tiver, na próxima linha não vazia.\n * allowDate = false evita pegar linha que é só data\n * (útil pra NOME, NATURALIDADE, NACIONALIDADE etc.).\n */\nfunction extractLineValueByKeyword(\n  lines,\n  keywordRegex,\n  { allowDate = true } = {}\n) {\n  for (let i = 0; i < lines.length; i++) {\n    const original = lines[i];\n    const upper = original.toUpperCase();\n\n    const m = upper.match(keywordRegex);\n    if (m) {\n      // 1) Depois da palavra-chave na MESMA linha\n      let after = original.slice(m.index + m[0].length).trim();\n      after = after.replace(/^[\\s:,\\-\\/]+/, '').trim();\n\n      const isDate = /^\\d{2}[\\/.]\\d{2}[\\/.]\\d{4}$/.test(after);\n\n      // Se o que veio depois parecer só um rótulo tipo \"/ NAME\", ignora\n      if (isOnlyLabel(after)) {\n        after = '';\n      }\n\n      if (after && (allowDate || !isDate)) {\n        return after;\n      }\n\n      // 2) Se não der, pega a PRÓXIMA linha não vazia\n      for (let j = i + 1; j < lines.length; j++) {\n        const next = lines[j].trim();\n        if (!next) continue;\n\n        const nextIsDate = /^\\d{2}[\\/.]\\d{2}[\\/.]\\d{4}$/.test(next);\n        if (!allowDate && nextIsDate) continue;\n        if (isOnlyLabel(next)) continue;\n\n        return next;\n      }\n    }\n  }\n  return null;\n}\n\n// ==== CAMPOS ESPECÍFICOS (fallback em JS) ====\n\nfunction extractName(lines) {\n  return extractLineValueByKeyword(\n    lines,\n    /\\bNOME\\b|\\bNOME\\s*\\/\\s*NAME\\b|\\bNAME\\b/,\n    { allowDate: false }\n  );\n}\n\nfunction extractNationality(lines) {\n  return extractLineValueByKeyword(\n    lines,\n    /NACIONALIDADE\\b|NATIONALITY\\b/,\n    { allowDate: false }\n  );\n}\n\nfunction extractPlaceOfBirth(lines) {\n  return extractLineValueByKeyword(\n    lines,\n    /NATURALIDADE\\b|PLACE OF BIRTH\\b/,\n    { allowDate: false }\n  );\n}\n\nfunction extractSex(text) {\n  // \"SEXO: F\", \"SEX: M\", etc.\n  const m1 = text.match(\n    /SEXO?\\s*[/:]?\\s*(MASCULINO|FEMININO|MASC|FEM|M|F)\\b/i\n  );\n  if (m1) {\n    const val = m1[1].toUpperCase();\n    if (val.startsWith('M')) return 'M';\n    if (val.startsWith('F')) return 'F';\n  }\n\n  // CPF seguido de M/F na mesma linha (fallback)\n  const m2 = text.match(\n    /\\d{3}[.\\s]?\\d{3}[.\\s]?\\d{3}[-\\s]?\\d{2}\\s*([MF])\\b/\n  );\n  if (m2) return m2[1];\n\n  return null;\n}\n\n/**\n * ==== LOOP PRINCIPAL DOS ITENS ====\n */\n\nfor (const item of items) {\n  let data = {};\n\n  // stdout vem como string JSON do Python\n  if (\n    typeof item.json.stdout === 'string' &&\n    item.json.stdout.trim().length > 0\n  ) {\n    try {\n      data = JSON.parse(item.json.stdout);\n    } catch (e) {\n      data = {};\n    }\n  }\n  // ou já como objeto (caso você mude o Execute Command no futuro)\n  else if (item.json.raw_text || item.json.parsed) {\n    data = item.json;\n  }\n\n  const rawText = (data.raw_text || '').replace(/\\r/g, '');\n  const lines = rawText\n    .split('\\n')\n    .map((l) => l.trim())\n    .filter((l) => l.length > 0);\n\n  // 🟢 SE JÁ EXISTIR \"parsed\" DO PYTHON, USAR COMO PRIORIDADE\n  const parsed = data.parsed || {};\n\n  const cpf =\n    parsed.cpf ||\n    extractCpf(rawText);\n\n  const name =\n    parsed.name ||\n    extractName(lines);\n\n  const sex =\n    parsed.sex ||\n    extractSex(rawText);\n\n  const dateOfBirth =\n    parsed.date_of_birth ||\n    extractDateNear(rawText, ['NASC', 'NASCIMENTO', 'BIRTH']);\n\n  const expiryDate =\n    parsed.expiry_date ||\n    extractDateNear(rawText, [\n      'VALIDADE',\n      'EXPIRA',\n      'EXPIRY',\n      'EXPEDIÇÃO',\n      'EXPEDICAO',\n    ]);\n\n  const nationality =\n    parsed.nationality ||\n    extractNationality(lines);\n\n  const placeOfBirth =\n    parsed.place_of_birth ||\n    extractPlaceOfBirth(lines);\n\n  const result = {\n    name: name || null,\n    cpf: cpf || null,\n    sex: sex || null,\n    date_of_birth: dateOfBirth || null,\n    nationality: nationality || null,\n    place_of_birth: placeOfBirth || null,\n    expiry_date: expiryDate || null,\n    raw_text: rawText || null,\n  };\n\n  results.push({ json: result });\n}\n\nreturn results;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        624,
+        -96
+      ],
+      "id": "5780435c-c2c7-4f22-a678-e92144292670",
+      "name": "JS – Processar Texto OCR"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7c06ee9e-9563-4e8a-b807-b0b18368384b",
+              "leftValue": "={{ $json.cpf || $json.rg || $json.cnpj }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "169af194-fd26-40d0-84ff-6881093b2826",
+              "leftValue": "={{ $json.name || $json.nome }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        832,
+        -96
+      ],
+      "id": "e7c9a06c-64b6-49c6-92ba-f5da1d1b4aed",
+      "name": "IF – Documento Possui Campos?"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst output = [];\n\n// Funções de validação de CPF, CNPJ, RG\nfunction validarCPF(cpf) {\n  if (!cpf) return false;\n  cpf = cpf.replace(/[^\\d]+/g, '');\n  if (cpf.length !== 11 || !!cpf.match(/(\\d)\\1{10}/)) return false;\n  cpf = cpf.split('').map(el => +el);\n  const rest = (count) =>\n    (cpf.slice(0, count - 1).reduce(\n      (sum, el, index) => (sum + el * (count - index)),\n      0\n    ) * 10) % 11;\n\n  return rest(10) === cpf[9] && rest(11) === cpf[10];\n}\n\nfunction validarCNPJ(cnpj) {\n  if (!cnpj) return false;\n  cnpj = cnpj.replace(/[^\\d]+/g, '');\n  if (cnpj.length !== 14 || !!cnpj.match(/(\\d)\\1{13}/)) return false;\n  cnpj = cnpj.split('').map(el => +el);\n\n  const calc = (x) => {\n    const slice = cnpj.slice(0, x);\n    let factor = x - 7;\n    let sum = 0;\n\n    for (let i = x; i >= 1; i--) {\n      const n = slice[x - i];\n      sum += n * factor--;\n      if (factor < 2) factor = 9;\n    }\n\n    const rest = sum % 11;\n    return rest < 2 ? 0 : 11 - rest;\n  };\n\n  return calc(12) === cnpj[12] && calc(13) === cnpj[13];\n}\n\nfunction validarRG(rg) {\n  if (!rg) return false;\n  rg = rg.replace(/[^\\d]+/g, '');\n  // Validação básica: RG deve ter entre 5 e 10 dígitos (varia por estado)\n  return rg.length >= 5 && rg.length <= 10;\n}\n\nfunction validarEndereco(endereco) {\n  if (!endereco || endereco.length < 10) return false; // Endereço muito curto\n  // Aqui daria pra colocar regex de CEP, número, etc.\n  return true;\n}\n\nfor (const item of items) {\n  // pega os campos que podem existir no JSON\n  const { cpf, rg, cnpj, name, nome, endereco, document_type } = item.json;\n\n  const pessoaNome = name || nome || null; // compatível com name OU nome\n\n  let isValid = true;\n  let validationMessages = [];\n\n  // Validação do documento\n  if (cpf) {\n    if (!validarCPF(cpf)) {\n      isValid = false;\n      validationMessages.push('CPF inválido.');\n    }\n  } else if (cnpj) {\n    if (!validarCNPJ(cnpj)) {\n      isValid = false;\n      validationMessages.push('CNPJ inválido.');\n    }\n  } else if (rg) {\n    if (!validarRG(rg)) {\n      isValid = false;\n      validationMessages.push('RG inválido ou formato incorreto.');\n    }\n  } else {\n    isValid = false;\n    validationMessages.push('Nenhum documento de identificação (CPF, CNPJ, RG) válido encontrado.');\n  }\n\n  // Validação do nome\n  if (!pessoaNome || pessoaNome.length < 5) {\n    isValid = false;\n    validationMessages.push('Nome não encontrado ou muito curto.');\n  }\n\n  // Exemplo de validação de endereço (descomente se tiver endereço)\n  // if (endereco && !validarEndereco(endereco)) {\n  //   isValid = false;\n  //   validationMessages.push('Endereço inválido.');\n  // }\n\n  output.push({\n    json: {\n      ...item.json,\n      // garante que name fique preenchido com o que foi usado\n      name: pessoaNome,\n      is_document_valid: isValid,\n      validation_messages: validationMessages.join('; ')\n    }\n  });\n}\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1072,
+        -160
+      ],
+      "id": "6795326e-6ae8-4bf1-be2c-84e5509a117e",
+      "name": "JS – Validar Documento"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n   c.ID_CANDIDATO, \n   c.NOME_PRIMEIRO, \n   c.NOME_ULTIMO, \n   c.CPF_NUMERO, \n   c.RG_NUMERO, \n   c.EMAIL, \n   d.ID_DOCUMENTO, \n   d.TIPO_DOCUMENTO, \n   d.NUMERO_DOCUMENTO \nFROM CANDIDATOS c \nLEFT JOIN DOCUMENTOS d ON c.ID_CANDIDATO = d.ID_CANDIDATO \nWHERE \n   ($1 <> '__NULL__' AND c.CPF_NUMERO = $1) OR \n   ($2 <> '__NULL__' AND c.RG_NUMERO = $2) OR \n   ($3 <> '__NULL__' AND c.EMAIL = $3);\n",
+        "options": {
+          "queryReplacement": "={{$json.cpf || '__NULL__'}},{{$json.rg || '__NULL__'}},{{$json.email || '__NULL__'}}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1280,
+        -160
+      ],
+      "id": "05849bf6-a357-4661-8f42-8a201507be7d",
+      "name": "SQL – Consultar Candidato",
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "wFsZq2Ji1xC5QiZ4",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6bbf7aaa-6fc0-41d9-b612-d9cf523c87e4",
+              "leftValue": "={{ Object.keys($json).length }}",
+              "rightValue": "={{ 0 }}",
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1488,
+        -160
+      ],
+      "id": "b955e2bb-083d-488e-8d26-f2c9f02900ca",
+      "name": "IF – Candidato Encontrado"
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "value": "candidatos_erro_teste",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1696,
+        -64
+      ],
+      "id": "61d7bf48-8f06-43d9-93b6-16b8f6fba928",
+      "name": "DB – Inserir Novo Candidato",
+      "credentials": {
+        "postgres": {
+          "id": "wFsZq2Ji1xC5QiZ4",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4640a240-e968-4a54-88e3-e45004b497ef",
+              "leftValue": "={{ $node[\"JS – Validar Documento\"].json.is_document_valid }}",
+              "rightValue": "0",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1904,
+        -64
+      ],
+      "id": "55500866-0aff-45c9-a32c-4d9ffbc238e7",
+      "name": "IF – Documento Válido?"
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "value": "alertas_notificacoes",
+          "mode": "list",
+          "cachedResultName": "alertas_notificacoes"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "tipo_destinatario": "SYSTEM_LOG",
+            "identificador_destinatario": "N/A",
+            "tipo_alerta": "DOCUMENTO_VALIDADO",
+            "mensagem": "={{   \"Documento validado com sucesso para o candidato \"   + $json.nome_primeiro + \" \" + $json.nome_ultimo   + \" (CPF: \" + ($json.cpf_numero || \"N/A\") + \").\" }}",
+            "status_alerta": "ATIVO",
+            "prioridade_alerta": "BAIXA",
+            "data_criacao": "={{ $now }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "id_alerta",
+              "displayName": "id_alerta",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "id_validacao",
+              "displayName": "id_validacao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "tipo_destinatario",
+              "displayName": "tipo_destinatario",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "identificador_destinatario",
+              "displayName": "identificador_destinatario",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tipo_alerta",
+              "displayName": "tipo_alerta",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "mensagem",
+              "displayName": "mensagem",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status_alerta",
+              "displayName": "status_alerta",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "prioridade_alerta",
+              "displayName": "prioridade_alerta",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "data_criacao",
+              "displayName": "data_criacao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "data_dismissao",
+              "displayName": "data_dismissao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "outputColumns": [
+            "id_alerta"
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2112,
+        -128
+      ],
+      "id": "845b2efe-e66a-4698-b973-94177e5c1981",
+      "name": "DB – Inserir Validação OK",
+      "credentials": {
+        "postgres": {
+          "id": "wFsZq2Ji1xC5QiZ4",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "value": "alertas_notificacoes",
+          "mode": "list",
+          "cachedResultName": "alertas_notificacoes"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id_validacao": "={{ null }}",
+            "tipo_destinatario": "SYSTEM_LOG",
+            "identificador_destinatario": "N/A",
+            "tipo_alerta": "DOCUMENTO_INVALIDO",
+            "mensagem": "=Falha na validação para documento de {{ $json.nome_primeiro || 'candidato desconhecido' }}. Mensagens: {{ $json.validation_messages || 'N/A' }}.",
+            "status_alerta": "ATIVO",
+            "prioridade_alerta": "ALTA",
+            "data_criacao": "={{ $now }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "id_alerta",
+              "displayName": "id_alerta",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "id_validacao",
+              "displayName": "id_validacao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tipo_destinatario",
+              "displayName": "tipo_destinatario",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "identificador_destinatario",
+              "displayName": "identificador_destinatario",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tipo_alerta",
+              "displayName": "tipo_alerta",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "mensagem",
+              "displayName": "mensagem",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status_alerta",
+              "displayName": "status_alerta",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "prioridade_alerta",
+              "displayName": "prioridade_alerta",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "data_criacao",
+              "displayName": "data_criacao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "data_dismissao",
+              "displayName": "data_dismissao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "outputColumns": [
+            "id_alerta"
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2112,
+        32
+      ],
+      "id": "3fea600f-0354-48e7-854e-29a7cdc6f909",
+      "name": "DB – Registrar Alerta Erro",
+      "credentials": {
+        "postgres": {
+          "id": "wFsZq2Ji1xC5QiZ4",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "TRUNCATE TABLE candidatos RESTART IDENTITY CASCADE;\nTRUNCATE TABLE documentos RESTART IDENTITY CASCADE;\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1456,
+        272
+      ],
+      "id": "6256c2df-a612-49ac-a5e8-578db8e23ec8",
+      "name": "DEBUG – Limpar candidatos/documentos",
+      "credentials": {
+        "postgres": {
+          "id": "wFsZq2Ji1xC5QiZ4",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Trigger – Arquivo Recebido": {
+      "main": [
+        [
+          {
+            "node": "Loop – Processar Arquivos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop – Processar Arquivos": {
+      "main": [
+        [
+          {
+            "node": "OCR – Extrair Texto (Tesseract)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Loop – Processar Arquivos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OCR – Extrair Texto (Tesseract)": {
+      "main": [
+        [
+          {
+            "node": "JS – Processar Texto OCR",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "JS – Processar Texto OCR": {
+      "main": [
+        [
+          {
+            "node": "IF – Documento Possui Campos?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF – Documento Possui Campos?": {
+      "main": [
+        [
+          {
+            "node": "JS – Validar Documento",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "JS – Validar Documento": {
+      "main": [
+        [
+          {
+            "node": "SQL – Consultar Candidato",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQL – Consultar Candidato": {
+      "main": [
+        [
+          {
+            "node": "IF – Candidato Encontrado",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF – Candidato Encontrado": {
+      "main": [
+        [],
+        [
+          {
+            "node": "DB – Inserir Novo Candidato",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB – Inserir Novo Candidato": {
+      "main": [
+        [
+          {
+            "node": "IF – Documento Válido?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF – Documento Válido?": {
+      "main": [
+        [
+          {
+            "node": "DB – Inserir Validação OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DB – Registrar Alerta Erro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false,
+    "errorWorkflow": "UCeLZg2klRFyLnmT"
+  },
+  "versionId": "d1e301fc-d715-45c5-a949-a0d9e806413c",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "fad004ea26c7532f6653e10c89a0601b31a5f00daf10fb36711630122d8cdc02"
+  },
+  "id": "joIUB6ND1xF9HfGa",
+  "tags": []
+}

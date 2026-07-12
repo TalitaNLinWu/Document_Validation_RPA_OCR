@@ -1,0 +1,39 @@
+# Environment variables and credentials
+.env
+.env.*
+credentials/
+secrets/
+
+# n8n local data
+.n8n/
+database.sqlite
+*.sqlite
+*.db
+
+# Personal documents and uploads
+documents/
+uploads/
+data/
+*.pdf
+*.jpg
+*.jpeg
+*.png
+
+# Logs
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+Thumbs.db
+.DS_Store
+desktop.ini
